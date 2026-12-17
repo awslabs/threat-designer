@@ -271,7 +271,11 @@ def _upload():
     try:
         body = router.current_event.json_body
         file_type = body.get("file_type")
-        return generate_presigned_url(file_type)
+        if "/mcp" in router.current_event.path:
+            owner = "MCP"
+        else:
+            owner = router.current_event.request_context.authorizer.get("user_id")
+        return generate_presigned_url(owner, file_type)
     except Exception as e:
         LOG.exception(e)
 

@@ -411,6 +411,31 @@ class TestPostEndpoints:
 
         assert "upload_url" in result or "presigned" in result
 
+    @pytest.mark.parametrize(
+        "path,expected_owner",
+        [
+            ("/threat-designer/upload", "user-123"),
+            ("/threat-designer/mcp/upload", "MCP"),
+        ],
+    )
+    @patch("routes.threat_designer_route.generate_presigned_url")
+    @patch("routes.threat_designer_route.router")
+    def test_upload_scopes_key_to_caller(
+        self, mock_router, mock_generate_presigned_url, path, expected_owner
+    ):
+        """The upload key is issued to the caller so invoke_lambda can check it."""
+        mock_router.current_event.json_body = {"file_type": "image/png"}
+        mock_router.current_event.path = path
+        mock_router.current_event.request_context.authorizer.get.return_value = (
+            "user-123"
+        )
+
+        from routes.threat_designer_route import _upload
+
+        _upload()
+
+        mock_generate_presigned_url.assert_called_once_with(expected_owner, "image/png")
+
 
 # ============================================================================
 # PUT Endpoint Tests

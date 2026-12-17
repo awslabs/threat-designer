@@ -95,7 +95,7 @@ class TestInvokeLambda:
         mock_uuid.return_value.__str__ = Mock(return_value="test-uuid-123")
 
         payload = {
-            "s3_location": "test-key.json",
+            "s3_location": "user-123/00000000-0000-4000-8000-000000000001",
             "iteration": 1,
             "reasoning": 0,
             "description": "Test description",
@@ -120,7 +120,10 @@ class TestInvokeLambda:
 
         # Verify payload structure
         payload_arg = json.loads(call_args[1]["payload"])
-        assert payload_arg["input"]["s3_location"] == "test-key.json"
+        assert (
+            payload_arg["input"]["s3_location"]
+            == "user-123/00000000-0000-4000-8000-000000000001"
+        )
         assert payload_arg["input"]["owner"] == "user-123"
         assert payload_arg["input"]["replay"] is False
 
@@ -248,7 +251,7 @@ class TestInvokeLambda:
         )
 
         payload = {
-            "s3_location": "test-key.json",
+            "s3_location": "user-123/00000000-0000-4000-8000-000000000001",
             "iteration": 1,
             "reasoning": 0,
             "description": "Test description",
@@ -374,7 +377,7 @@ class TestInvokeLambdaAuthorization:
             "editor-456",
             {
                 "id": "parent-job",
-                "s3_location": "new-key.png",
+                "s3_location": "editor-456/00000000-0000-4000-8000-000000000001",
                 "version": True,
                 "mirror_sharing": True,
             },
@@ -404,7 +407,11 @@ class TestInvokeLambdaAuthorization:
 
         result = invoke_lambda(
             "editor-456",
-            {"id": "parent-job", "s3_location": "new-key.png", "version": True},
+            {
+                "id": "parent-job",
+                "s3_location": "editor-456/00000000-0000-4000-8000-000000000001",
+                "version": True,
+            },
         )
 
         assert result["id"] != "parent-job"
@@ -433,7 +440,7 @@ class TestInvokeLambdaAuthorization:
             "user-123",
             {
                 "id": "parent-job",
-                "s3_location": "new-key.png",
+                "s3_location": "user-123/00000000-0000-4000-8000-000000000001",
                 "version": True,
                 "mirror_sharing": True,
             },
@@ -478,7 +485,13 @@ class TestInvokeLambdaAuthorization:
     ):
         """Without an id there is nothing to authorize against."""
         with pytest.raises(ValidationError):
-            invoke_lambda("user-123", {flag: True, "s3_location": "key.png"})
+            invoke_lambda(
+                "user-123",
+                {
+                    flag: True,
+                    "s3_location": "user-123/00000000-0000-4000-8000-000000000001",
+                },
+            )
 
         mock_require_access.assert_not_called()
         self._assert_nothing_written(
@@ -496,7 +509,9 @@ class TestInvokeLambdaAuthorization:
         mock_agent_client,
     ):
         """A fresh create generates its own id, so there is no target to authorize."""
-        invoke_lambda("user-123", {"s3_location": "key.png"})
+        invoke_lambda(
+            "user-123", {"s3_location": "user-123/00000000-0000-4000-8000-000000000001"}
+        )
 
         mock_require_access.assert_not_called()
         mock_agent_client.invoke_agent_runtime.assert_called_once()
@@ -654,7 +669,12 @@ class TestReplayAndVersionSideEffects:
         """Losing the backup for any other reason must not pass silently."""
         mock_dynamodb.Table.return_value.get_item.return_value = self.PARENT
         mock_backup_table.put_item.side_effect = ClientError(
-            {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": ""}},
+            {
+                "Error": {
+                    "Code": "ProvisionedThroughputExceededException",
+                    "Message": "",
+                }
+            },
             "PutItem",
         )
 
@@ -686,7 +706,11 @@ class TestReplayAndVersionSideEffects:
 
         result = invoke_lambda(
             "editor-456",
-            {"id": "parent-job", "s3_location": "new-key.png", "version": True},
+            {
+                "id": "parent-job",
+                "s3_location": "editor-456/00000000-0000-4000-8000-000000000001",
+                "version": True,
+            },
         )
 
         status_item = mock_status_table.put_item.call_args[1]["Item"]
@@ -718,7 +742,11 @@ class TestReplayAndVersionSideEffects:
 
         result = invoke_lambda(
             "editor-456",
-            {"id": "parent-job", "s3_location": "new-key.png", "version": True},
+            {
+                "id": "parent-job",
+                "s3_location": "editor-456/00000000-0000-4000-8000-000000000001",
+                "version": True,
+            },
         )
 
         grant = mock_sharing_table.put_item.call_args[1]["Item"]
@@ -751,7 +779,11 @@ class TestReplayAndVersionSideEffects:
 
         invoke_lambda(
             "reader-789",
-            {"id": "parent-job", "s3_location": "new-key.png", "version": True},
+            {
+                "id": "parent-job",
+                "s3_location": "reader-789/00000000-0000-4000-8000-000000000001",
+                "version": True,
+            },
         )
 
         grant = mock_sharing_table.put_item.call_args[1]["Item"]
@@ -779,13 +811,205 @@ class TestReplayAndVersionSideEffects:
 
         invoke_lambda(
             "alice-123",
-            {"id": "parent-job", "s3_location": "new-key.png", "version": True},
+            {
+                "id": "parent-job",
+                "s3_location": "alice-123/00000000-0000-4000-8000-000000000001",
+                "version": True,
+            },
         )
 
         mock_sharing_table.put_item.assert_not_called()
         agent_state = mock_create_item.call_args[0][0]
         assert agent_state["owner"] == "alice-123"
         assert "is_shared" not in agent_state
+
+
+ALICE_KEY = "alice-123/11111111-1111-4111-8111-111111111111"
+BOB_KEY = "bob-456/22222222-2222-4222-8222-222222222222"
+
+
+@patch.object(threat_designer_service, "agent_core_client")
+@patch.object(threat_designer_service, "backup_table")
+@patch.object(threat_designer_service, "table")
+@patch.object(threat_designer_service, "dynamodb")
+@patch("services.threat_designer_service.create_dynamodb_item")
+class TestInvokeLambdaRejectsForeignS3Keys:
+    """
+    delete_tm deletes, and the download endpoint signs, whatever keys a record holds,
+    authorizing only against the record. A user who learned someone else's key (as a
+    collaborator, or before being removed) must not be able to attach it to a model of
+    their own, or they could delete the object or keep reading it.
+    """
+
+    @staticmethod
+    def _assert_nothing_written(mock_status_table, mock_agent_client, mock_create_item):
+        mock_status_table.put_item.assert_not_called()
+        mock_agent_client.invoke_agent_runtime.assert_not_called()
+        mock_create_item.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"s3_location": ALICE_KEY},
+            {"s3_locations": [ALICE_KEY]},
+            {"s3_locations": [BOB_KEY, ALICE_KEY]},
+            {"s3_location": BOB_KEY, "s3_locations": [ALICE_KEY]},
+            # An empty first entry must not short-circuit the check on the rest.
+            {"s3_locations": ["", ALICE_KEY]},
+            # Legacy unprefixed keys are only ever read from existing records.
+            {"s3_location": "11111111-1111-4111-8111-111111111111"},
+            {"s3_location": "bob-456/../alice-123/x"},
+            {"s3_location": "bob-456/"},
+            {"s3_locations": "bob-456/22222222-2222-4222-8222-222222222222"},
+        ],
+    )
+    def test_new_model_with_foreign_key_rejected(
+        self,
+        mock_create_item,
+        mock_dynamodb,
+        mock_status_table,
+        mock_backup_table,
+        mock_agent_client,
+        payload,
+    ):
+        with pytest.raises((UnauthorizedError, ValidationError)):
+            invoke_lambda("bob-456", payload)
+        self._assert_nothing_written(
+            mock_status_table, mock_agent_client, mock_create_item
+        )
+
+    @patch("utils.authorization.require_access")
+    def test_version_with_parent_owners_key_rejected(
+        self,
+        mock_require_access,
+        mock_create_item,
+        mock_dynamodb,
+        mock_status_table,
+        mock_backup_table,
+        mock_agent_client,
+    ):
+        """A version needs a fresh upload; reusing the parent's key is refused."""
+        mock_require_access.return_value = {"access_level": "READ_ONLY"}
+        with pytest.raises(UnauthorizedError):
+            invoke_lambda(
+                "bob-456",
+                {"id": "alice-job", "version": True, "s3_location": ALICE_KEY},
+            )
+        self._assert_nothing_written(
+            mock_status_table, mock_agent_client, mock_create_item
+        )
+
+    def test_mcp_cannot_submit_user_keys(
+        self,
+        mock_create_item,
+        mock_dynamodb,
+        mock_status_table,
+        mock_backup_table,
+        mock_agent_client,
+    ):
+        with pytest.raises(UnauthorizedError):
+            invoke_lambda("MCP", {"s3_location": ALICE_KEY})
+        self._assert_nothing_written(
+            mock_status_table, mock_agent_client, mock_create_item
+        )
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"s3_location": BOB_KEY},
+            {"s3_locations": [BOB_KEY]},
+            {"s3_locations": [BOB_KEY, "bob-456/33333333-3333-4333-8333-333333333333"]},
+        ],
+    )
+    def test_new_model_with_own_keys_accepted(
+        self,
+        mock_create_item,
+        mock_dynamodb,
+        mock_status_table,
+        mock_backup_table,
+        mock_agent_client,
+        payload,
+    ):
+        invoke_lambda("bob-456", payload)
+        agent_state = mock_create_item.call_args[0][0]
+        assert agent_state["s3_location"] == BOB_KEY
+        assert all(k.startswith("bob-456/") for k in agent_state["s3_locations"])
+
+    @patch("utils.authorization.require_access")
+    def test_replay_ignores_caller_supplied_keys(
+        self,
+        mock_require_access,
+        mock_create_item,
+        mock_dynamodb,
+        mock_status_table,
+        mock_backup_table,
+        mock_agent_client,
+    ):
+        """Replay reruns on the record's own keys, so a supplied key is dropped."""
+        mock_dynamodb.Table.return_value.get_item.return_value = {
+            "Item": {"job_id": "bob-job", "owner": "bob-456", "s3_location": BOB_KEY}
+        }
+        with patch(
+            "services.lock_service.get_lock_status", return_value={"locked": False}
+        ):
+            invoke_lambda(
+                "bob-456",
+                {"id": "bob-job", "replay": True, "s3_locations": [ALICE_KEY]},
+            )
+        sent = json.loads(
+            mock_agent_client.invoke_agent_runtime.call_args[1]["payload"]
+        )["input"]
+        assert sent["s3_location"] is None
+        assert sent["s3_locations"] == []
+        mock_create_item.assert_not_called()
+
+
+class TestUploadKeysAreOwnerScoped:
+    @patch.object(threat_designer_service, "s3_pre")
+    def test_presigned_upload_key_is_prefixed_with_owner(self, mock_s3_pre):
+        mock_s3_pre.generate_presigned_url.return_value = "https://signed"
+        result = threat_designer_service.generate_presigned_url("bob-456", "image/png")
+        assert result["name"].startswith("bob-456/")
+        assert (
+            mock_s3_pre.generate_presigned_url.call_args[1]["Params"]["Key"]
+            == result["name"]
+        )
+        # The key it issues is one invoke_lambda accepts from the same caller only.
+        threat_designer_service._validate_upload_keys("bob-456", [result["name"]])
+        with pytest.raises(UnauthorizedError):
+            threat_designer_service._validate_upload_keys("alice-123", [result["name"]])
+
+    @pytest.mark.parametrize("owner", [None, "", "a/b"])
+    def test_presigned_upload_requires_identity(self, owner):
+        with pytest.raises(UnauthorizedError):
+            threat_designer_service.generate_presigned_url(owner, "image/png")
+
+    def test_update_cannot_rewrite_s3_locations(self):
+        """delete_tm iterates s3_locations, so PUT must not be able to set it."""
+        mock_table = Mock()
+        mock_table.get_item.return_value = {
+            "Item": {
+                "job_id": "bob-job",
+                "owner": "bob-456",
+                "s3_location": BOB_KEY,
+                "s3_locations": [BOB_KEY],
+            }
+        }
+        mock_table.update_item.return_value = {"Attributes": {}}
+
+        update_dynamodb_item(
+            mock_table,
+            {"job_id": "bob-job"},
+            {"description": "x", "s3_locations": [ALICE_KEY]},
+            "bob-456",
+        )
+
+        update_call = mock_table.update_item.call_args[1]
+        assert ":val1" not in update_call["ExpressionAttributeValues"]
+        assert ALICE_KEY not in json.dumps(update_call["ExpressionAttributeValues"])
+        assert "s3_locations" in update_call["ExpressionAttributeNames"].values()
+        assert update_call["ExpressionAttributeValues"][":old_s3_locations"] == [BOB_KEY]
+        assert "#attr_s3_locations = :old_s3_locations" in update_call["ConditionExpression"]
 
 
 class TestFetchSharedExcludesOwnModels:
@@ -796,9 +1020,7 @@ class TestFetchSharedExcludesOwnModels:
 
     @patch.object(threat_designer_service, "dynamodb")
     @patch("services.threat_designer_service._batch_fetch_threat_models")
-    def test_own_model_is_not_returned_as_shared(
-        self, mock_batch_fetch, mock_dynamodb
-    ):
+    def test_own_model_is_not_returned_as_shared(self, mock_batch_fetch, mock_dynamodb):
         mock_sharing_table = Mock()
         mock_dynamodb.Table.return_value = mock_sharing_table
         mock_sharing_table.query.return_value = {

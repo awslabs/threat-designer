@@ -123,7 +123,7 @@ def update_dynamodb_item(
     key,
     update_attrs,
     owner,
-    locked_attributes=["owner", "s3_location", "job_id"],
+    locked_attributes=["owner", "s3_location", "s3_locations", "job_id"],
 ):
     """
     Update an item in DynamoDB table with owner validation and attribute locking
@@ -160,7 +160,9 @@ def update_dynamodb_item(
         current_item = table.get_item(Key=key)["Item"]
         expression_values = {
             ":current_owner": owner,  # Add owner check
-            **{f":old_{attr}": current_item[attr] for attr in locked_attributes},
+            # .get: records created before multi-file support have no s3_locations,
+            # and attribute_not_exists in the condition covers the missing case.
+            **{f":old_{attr}": current_item.get(attr) for attr in locked_attributes},
         }
 
         # Add update values
@@ -259,15 +261,34 @@ def delete_dynamodb_item(table, key, owner):
         raise
 
 
+def _upload_key_prefix(owner):
+    if not owner or "/" in owner:
+        raise UnauthorizedError("Caller identity is required")
+    return f"{owner}/"
+
+
+def _validate_upload_keys(owner, keys):
+    """Reject S3 keys the caller was not issued by /threat-designer/upload.
+
+    The record's keys are what delete_tm deletes and what the download endpoint signs,
+    and both authorize against the record rather than the object. Accepting any key
+    would let a user who has seen someone else's key (a collaborator, or one who has
+    since been removed) attach it to a model of their own, then delete it or keep
+    downloading it. generate_presigned_url prefixes every key with the uploader's id,
+    so ownership is checked here without a lookup.
+    """
+    prefix = _upload_key_prefix(owner)
+    for key in keys:
+        if not isinstance(key, str) or not key.startswith(prefix):
+            raise UnauthorizedError("Architecture diagram was not uploaded by caller")
+        try:
+            uuid.UUID(key[len(prefix) :])
+        except ValueError:
+            raise UnauthorizedError("Architecture diagram was not uploaded by caller")
+
+
 @tracer.capture_method
 def invoke_lambda(owner, payload):
-    # Support both single s3_location (backward compat) and s3_locations (multi-file)
-    s3_locations = payload.get("s3_locations", [])
-    s3_location = payload.get("s3_location")
-    if not s3_location and s3_locations:
-        s3_location = s3_locations[0]  # Use first file for backward compatibility
-    if not s3_locations and s3_location:
-        s3_locations = [s3_location]
     iteration = payload.get("iteration")
     # Reasoning levels run 1-4; there is no "off" level. The agent normalizes a
     # legacy 0 from an older client up to the minimum.
@@ -289,6 +310,25 @@ def invoke_lambda(owner, payload):
     # the agent takes the version branch.
     if is_replay and is_version:
         raise ValidationError("'replay' and 'version' cannot both be set")
+
+    # Replay re-runs on the keys already stored on the record (the agent reads them
+    # from there), so a caller-supplied key is dropped rather than validated. Every
+    # other request carries a fresh upload, which must be the caller's own.
+    if is_replay:
+        s3_location, s3_locations = None, []
+    else:
+        # Support both single s3_location (backward compat) and s3_locations (multi-file)
+        s3_locations = payload.get("s3_locations") or []
+        s3_location = payload.get("s3_location")
+        if not isinstance(s3_locations, list):
+            raise ValidationError("'s3_locations' must be a list")
+        if not s3_location and s3_locations:
+            s3_location = s3_locations[0]  # Use first file for backward compatibility
+        if not s3_locations and s3_location:
+            s3_locations = [s3_location]
+        _validate_upload_keys(
+            owner, [s3_location, *s3_locations] if s3_locations else []
+        )
 
     target_id = payload.get("id")
     if (is_replay or is_version) and not target_id:
@@ -1679,8 +1719,10 @@ def delete_session(job_id, session_id, owner, override_execution_owner=False):
 
 
 @tracer.capture_method
-def generate_presigned_url(file_type="image/png", expiration=300):
-    key = str(uuid.uuid4())
+def generate_presigned_url(owner, file_type="image/png", expiration=300):
+    # The owner prefix is what invoke_lambda checks to confirm the caller uploaded
+    # the key they submit. See _validate_upload_keys.
+    key = f"{_upload_key_prefix(owner)}{uuid.uuid4()}"
     try:
         response = s3_pre.generate_presigned_url(
             "put_object",

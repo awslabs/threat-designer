@@ -1,13 +1,19 @@
 """Service for Spaces — document collections indexed in a Bedrock Knowledge Base."""
 
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import boto3
 from aws_lambda_powertools import Logger, Tracer
-from exceptions.exceptions import InternalError, NotFoundError, UnauthorizedError
+from exceptions.exceptions import (
+    BadRequestError,
+    InternalError,
+    NotFoundError,
+    UnauthorizedError,
+)
 
 SPACES_TABLE = os.environ.get("SPACES_TABLE")
 SPACE_SHARING_TABLE = os.environ.get("SPACE_SHARING_TABLE")
@@ -31,6 +37,43 @@ bedrock_agent_client = boto3.client("bedrock-agent")
 
 LOG = Logger(serialize_stacktrace=False)
 tracer = Tracer()
+
+
+_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,16}$")
+
+
+def _document_key_prefix(space_id: str) -> str:
+    return f"spaces/{space_id}/"
+
+
+def _document_ext(filename: str) -> str:
+    ext = filename.rsplit(".", 1)[-1] if "." in filename else ""
+    return ext if _EXT_RE.match(ext) else "bin"
+
+
+def _validate_document_key(space_id: str, document_id: str, s3_key: str) -> None:
+    """Reject a confirm whose s3_key is not the key issued for this document.
+
+    The upload URL endpoint issues spaces/{space_id}/{document_id}.{ext}. The
+    confirm endpoint receives that key back from the client, and the delete
+    paths later act on whatever key the record holds. Without this check a
+    caller could record another space's key in a space they own, then delete
+    it, or overwrite its KB metadata sidecar so the other space's document is
+    retrieved under their space_id.
+    """
+    try:
+        canonical = str(uuid.UUID(document_id)) == document_id
+    except (ValueError, AttributeError, TypeError):
+        canonical = False
+    if not canonical:
+        raise BadRequestError("Invalid document_id")
+    expected = f"{_document_key_prefix(space_id)}{document_id}."
+    if not s3_key.startswith(expected) or not _EXT_RE.match(s3_key[len(expected) :]):
+        raise BadRequestError("s3_key was not issued for this document")
+
+
+def _owns_key(space_id: str, s3_key: str) -> bool:
+    return s3_key.startswith(_document_key_prefix(space_id))
 
 
 def _now() -> str:
@@ -348,8 +391,8 @@ def _do_generate_document_upload_url(
     authorize first (owner check or governance group check).
     """
     document_id = str(uuid.uuid4())
-    ext = filename.rsplit(".", 1)[-1] if "." in filename else "bin"
-    s3_key = f"spaces/{space_id}/{document_id}.{ext}"
+    # _validate_document_key accepts only this shape at confirm time.
+    s3_key = f"{_document_key_prefix(space_id)}{document_id}.{_document_ext(filename)}"
 
     presigned_url = s3_client.generate_presigned_url(
         "put_object",
@@ -377,6 +420,7 @@ def _do_confirm_document_upload(
     space_id: str, document_id: str, s3_key: str, filename: str
 ) -> Dict[str, Any]:
     """Document-confirm logic without authorization. Callers must authorize first."""
+    _validate_document_key(space_id, document_id, s3_key)
     now = _now()
     item = {
         "space_id": space_id,
@@ -503,8 +547,17 @@ def _do_delete_document(space_id: str, document_id: str) -> None:
     item = resp["Item"]
     s3_key = item.get("s3_key")
 
-    # Delete from S3 + metadata sidecar
-    if s3_key:
+    # Delete from S3 + metadata sidecar. Records written before confirm
+    # validated keys may point outside this space; drop the row but leave
+    # the object alone.
+    if s3_key and not _owns_key(space_id, s3_key):
+        LOG.warning(
+            "Skipping S3 delete for key outside space",
+            space_id=space_id,
+            document_id=document_id,
+            s3_key=s3_key,
+        )
+    elif s3_key:
         try:
             s3_client.delete_object(Bucket=SPACES_BUCKET, Key=s3_key)
             s3_client.delete_object(Bucket=SPACES_BUCKET, Key=f"{s3_key}.metadata.json")
@@ -547,14 +600,23 @@ def _purge_space_documents(space_id: str) -> None:
 
     for item in doc_items:
         s3_key = item.get("s3_key")
-        if s3_key:
+        if s3_key and not _owns_key(space_id, s3_key):
+            LOG.warning(
+                "Skipping S3 delete for key outside space during purge",
+                space_id=space_id,
+                document_id=item["document_id"],
+                s3_key=s3_key,
+            )
+        elif s3_key:
             try:
                 s3_client.delete_object(Bucket=SPACES_BUCKET, Key=s3_key)
                 s3_client.delete_object(
                     Bucket=SPACES_BUCKET, Key=f"{s3_key}.metadata.json"
                 )
             except Exception as e:
-                LOG.warning("S3 delete failed during purge", error=str(e), s3_key=s3_key)
+                LOG.warning(
+                    "S3 delete failed during purge", error=str(e), s3_key=s3_key
+                )
         docs_table.delete_item(
             Key={"space_id": space_id, "document_id": item["document_id"]}
         )
